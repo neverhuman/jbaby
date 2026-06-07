@@ -1,0 +1,21 @@
+Dataset:
+https://data.keithito.com/data/speech/LJSpeech-1.1.tar.bz2
+
+[I’ll verify the GitHub project and model details rather than guessing, since “Pifer” sounds like it may be Piper TTS and the parameter count can vary by voice/model.
+
+Thought for 15s
+
+You’re thinking of Piper TTS — not “Pifer.”
+
+It’s the rhasspy/piper project: “a fast, local neural text to speech system.” The original GitHub repo is now archived and says development moved to OHF-Voice/piper1-gpl.
+
+Parameter count depends on the Piper voice quality tier:
+
+Piper voice tier	Audio	Params
+x_low	16 kHz	5–7M
+low	16 kHz	15–20M
+medium	22.05 kHz	15–20M
+high	22.05 kHz	28–32M
+
+So the answer is: Piper models are roughly 5M–32M parameters, with the common medium voices around 15–20M params.]
+

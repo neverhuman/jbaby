@@ -1,0 +1,52 @@
+name: jankurai
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jankurai-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jankurai-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure pinned jankurai on PATH
+        run: bash ops/ci/ensure-jankurai.sh
+
+      - name: jankurai --version
+        run: jankurai --version
+
+      - name: Jankurai repo-score gate
+        run: |
+          mkdir -p .jankurai
+          jankurai . \
+            --policy agent/audit-policy.toml \
+            --json .jankurai/repo-score.json \
+            --md .jankurai/repo-score.md \
+            --fail-under 50
+
+      - name: Upload jankurai repo-score artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jankurai-repo-score
+          path: |
+            .jankurai/repo-score.json
+            .jankurai/repo-score.md
+          if-no-files-found: warn

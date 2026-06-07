@@ -1,0 +1,30 @@
+# Large / generated artifacts (never committed)
+data/
+checkpoints/
+runs/
+vendor/
+target/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.ipynb_checkpoints/
+
+# Env / tooling
+.micromamba/
+.venv/
+node_modules/
+*.log
+
+# Model / audio blobs (belt-and-suspenders)
+*.ckpt
+*.onnx
+*.pt
+*.wav
+*.tar.bz2
+
+# jankurai regenerated score (policy/config under .jankurai/ stays tracked)
+.jankurai/repo-score.json
+.jankurai/repo-score.md

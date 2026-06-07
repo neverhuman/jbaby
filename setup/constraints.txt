@@ -1,0 +1,13 @@
+# Legacy "torch 1.13 era" lock for piper_train (rhasspy/piper). These pins prevent pip's
+# resolver from cascading: pytorch-lightning 1.7.7 has an UNBOUNDED torchmetrics dep, and
+# modern torchmetrics requires torch>=2.0 — which would silently drag torch to 2.x and break
+# piper_train (needs torch<2) and the PL 1.x `optimizer_idx` training API. We pin the whole
+# core set to mutually-compatible legacy versions. protobuf<=3.20.1 is required by PL 1.7.x.
+torch==1.13.1
+torchaudio==0.13.1
+pytorch-lightning==1.7.7
+torchmetrics==0.11.4
+numpy==1.23.5
+protobuf==3.20.1
+tensorboard==2.11.2
+onnxruntime==1.15.1

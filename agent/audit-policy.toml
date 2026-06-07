@@ -1,0 +1,26 @@
+# Ratchet baseline: this is a Python-first ML repo (piper_train fine-tuning) that will be
+# progressively Rustified. The standard profile floor is 85; we start the gate at the current
+# baseline and ratchet upward as we add Rust crates, tests, and security/UX lanes (see
+# docs/CAPS_BACKLOG.md). The AGGRESSIVE protection is the pre-commit `jankurai diff-audit`,
+# which blocks any commit that ADDS new caps/hard findings vs the prior commit.
+minimum_score = 50
+fail_on = ["critical"]
+advisory_on = ["high", "medium", "low"]
+
+[history]
+max_rows = 500
+max_bytes = 1048576
+dedupe = "consecutive-equivalent"
+mirror_env = "JANKURAI_HISTORY_MIRROR"
+mirror_required = false
+mirror_max_rows = 5000
+
+[scan]
+# jankurai scans the filesystem and ignores .gitignore, so exclude vendored code,
+# datasets, checkpoints, run artifacts, and generated dirs explicitly.
+excluded_paths = ["tips/", "vendor/", "data/", "checkpoints/", "runs/", "target/", "node_modules/", ".micromamba/"]
+
+[smart_scan]
+# After a clean full scan, only scan git-status changed files by default.
+full_scan_interval_secs = 3600
+roulette_rate = 0.10

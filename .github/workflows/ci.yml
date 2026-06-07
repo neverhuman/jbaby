@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: python syntax gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Compile all python sources (compileall)
+        run: python -m compileall -q python/
+
+      - name: py_compile every python/**/*.py
+        run: |
+          set -euo pipefail
+          # Fail fast on a syntax error in any tracked python source.
+          mapfile -d '' files < <(find python -type f -name '*.py' -not -path '*/__pycache__/*' -print0)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no python sources found under python/ — nothing to compile"
+            exit 0
+          fi
+          printf '%s\n' "${files[@]}"
+          python -m py_compile "${files[@]}"
+
+  jankurai-diff-audit:
+    name: jankurai diff-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure pinned jankurai on PATH
+        run: bash ops/ci/ensure-jankurai.sh
+
+      - name: jankurai diff-audit vs origin/main
+        run: |
+          set -euo pipefail
+          # On a brand-new repo origin/main may not exist yet; keep the lane
+          # green in that case and only enforce once main is established.
+          if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+            jankurai diff-audit . --base-ref origin/main
+          else
+            echo "origin/main not found — running diff-audit in advisory mode"
+            jankurai diff-audit . --advisory-only
+          fi

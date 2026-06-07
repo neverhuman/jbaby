@@ -76,6 +76,7 @@ def parse_args():
     p.add_argument("--gpu-interval", type=float, default=2.0)
     p.add_argument("--limit-train-batches", type=float, default=1.0, help="<1.0 or small int for a smoke test")
     p.add_argument("--no-kpi", action="store_true", help="Disable the KPI scorecard (losses/telemetry only)")
+    p.add_argument("--no-mos", action="store_true", help="Disable predicted-MOS (UTMOS) to avoid torch.hub download")
     p.add_argument("--whisper-size", default="base")
     return p.parse_args()
 
@@ -149,7 +150,7 @@ def main():
     if not args.no_kpi:
         try:
             from kpi.scorecard import Scorer
-            scorer = Scorer(device="cpu", whisper_size=args.whisper_size, enable_speaker=True, enable_mos=True)
+            scorer = Scorer(device="cpu", whisper_size=args.whisper_size, enable_speaker=True, enable_mos=not args.no_mos)
             val_items = load_val_items(args.val_dataset, limit=args.val_subset)
             console.print(f"[cyan]KPI[/] loaded {len(val_items)} val utterances; scorecard every {args.val_every_batches} batches")
             callbacks.append(KpiValidationCallback(

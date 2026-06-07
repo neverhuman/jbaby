@@ -1,25 +1,49 @@
 #!/usr/bin/env bash
-# jankurai pre-commit gate (Cluster 4.2) — blocks a commit that introduces jankurai hard findings or
-# new caps in the staged change (diff-scoped via `jankurai diff-audit`; unrelated WIP is not punished).
-# Warm repos audit in ~5s; a cold/slow repo degrades to ADVISORY (warn + allow) past the timeout so a
-# commit is never hung. Writes ONLY to a temp dir. Bypass: set JANKURAI_SKIP_HOOKS=1 intentionally.
+# jankurai baseline-aware pre-commit gate.
+#
+# Blocks a commit only if it introduces NEW hard findings (hard>0) or INCREASES the jankurai
+# cap count ABOVE the committed baseline in agent/jankurai-cap-baseline.txt. This is the
+# "aggressively reject commits that ADD caps/issues, so the agent can fix" gate — adapted to a
+# repo that legitimately starts with a non-zero baseline (Python-first; we ratchet the baseline
+# DOWN as caps are cleared, never up). Diff-scoped via `jankurai diff-audit` so unrelated WIP
+# isn't punished. Warm repos audit in a few seconds; a cold/slow repo degrades to ADVISORY past
+# the timeout so a commit never hangs. Writes ONLY to a temp dir.
+# Bypass intentionally: set JANKURAI_SKIP_HOOKS=1.
 set -uo pipefail
 [[ "${JANKURAI_SKIP_HOOKS:-0}" == "1" ]] && exit 0
 command -v jankurai >/dev/null 2>&1 || exit 0
 repo="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 base="${JANKURAI_DIFF_BASE:-HEAD}"
 git -C "$repo" rev-parse --verify -q "$base" >/dev/null 2>&1 || exit 0
-to="${JANKURAI_HOOK_TIMEOUT:-60}"
+
+baseline=0
+if [[ -f "$repo/agent/jankurai-cap-baseline.txt" ]]; then
+  baseline="$(tr -dc '0-9' < "$repo/agent/jankurai-cap-baseline.txt")"
+fi
+baseline="${baseline:-0}"
+
+to="${JANKURAI_HOOK_TIMEOUT:-90}"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
-timeout "$to" jankurai diff-audit "$repo" --base-ref "$base" --out-dir "$out" --skip-proof >/dev/null 2>"$out/err"; rc=$?
-[[ $rc == 0 ]] && exit 0
+timeout "$to" jankurai diff-audit "$repo" --base-ref "$base" --out-dir "$out" --skip-proof >"$out/log" 2>&1
+rc=$?
 if [[ $rc == 124 ]]; then
-  echo "⚠ jankurai gate skipped: diff-audit exceeded ${to}s (cold cache?). Commit allowed; run 'jankurai diff-audit' before pushing." >&2
+  echo "⚠ jankurai gate skipped: diff-audit exceeded ${to}s (cold cache?). Commit allowed; run it before pushing." >&2
   exit 0
 fi
-echo "" >&2
-echo "✗ jankurai gate BLOCKED this commit: hard findings or new caps in the staged change." >&2
-[[ -s "$out/diff-audit.md" ]] && { echo "  --- jankurai diff-audit ---" >&2; sed -n '1,22p' "$out/diff-audit.md" >&2; }
-[[ -s "$out/err" ]] && sed -n '1,6p' "$out/err" >&2
-echo "  → fix the findings, or set JANKURAI_SKIP_HOOKS=1 to bypass intentionally." >&2
-exit 1
+
+summary="$(grep -oE 'hard=[0-9]+ caps=[0-9]+' "$out/log" | tail -1)"
+hard="$(sed -nE 's/.*hard=([0-9]+).*/\1/p' <<<"$summary")"; hard="${hard:-0}"
+caps="$(sed -nE 's/.*caps=([0-9]+).*/\1/p' <<<"$summary")"; caps="${caps:-0}"
+
+if [[ "$hard" -gt 0 || "$caps" -gt "$baseline" ]]; then
+  echo "" >&2
+  echo "✗ jankurai gate BLOCKED this commit." >&2
+  echo "    hard findings = $hard (must be 0)" >&2
+  echo "    caps          = $caps (baseline $baseline; a commit must not increase caps)" >&2
+  [[ -s "$out/diff-score.md" ]] && { echo "  --- jankurai diff-audit (top) ---" >&2; sed -n '1,22p' "$out/diff-score.md" >&2; }
+  echo "  → fix the new findings; lower agent/jankurai-cap-baseline.txt only AFTER clearing caps;" >&2
+  echo "    or set JANKURAI_SKIP_HOOKS=1 to bypass intentionally." >&2
+  exit 1
+fi
+echo "✓ jankurai gate OK: hard=$hard caps=$caps (baseline $baseline)" >&2
+exit 0

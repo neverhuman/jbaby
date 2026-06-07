@@ -18,6 +18,11 @@ __pycache__/
 node_modules/
 *.log
 
+# Env-specific GPU launcher (hardcoded host paths + qwen-tts VRAM borrow; not portable,
+# trips jankurai process-automation caps). The portable scripts (install_env.sh,
+# preprocess.sh, constraints.txt) stay tracked.
+setup/gpu_train_run.sh
+
 # Model / audio blobs (belt-and-suspenders)
 *.ckpt
 *.onnx

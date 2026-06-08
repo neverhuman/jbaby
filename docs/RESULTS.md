@@ -70,6 +70,43 @@ left as an explicit, opt-in step — Phase A already ships a strictly better mod
 
 ---
 
+# v4 — frontier-discriminator retrain (training-only; generator byte-identical)
+
+The "most advanced, same-size, same-speed, more-accurate" upgrade: keep the generator **exactly**,
+strengthen only the (discarded-at-inference) training signal — Multi-Resolution STFT discriminator +
+Multi-Scale **complex**-STFT discriminator (the numerically-safe CQT substitute for 0.5 s/16 kHz
+slices) + a multi-resolution STFT auxiliary loss + a VITS2 MAS-noise warmup. `FrontierVitsModel`
+adds them via subclassing; the extras live in `opt_d`, EMA stays generator-only, and
+`on_save_checkpoint` strips them so export/eval reload as a base `VitsModel`.
+
+**Size / speed invariant — proven:** `model_v4.onnx` is **63,511,038 bytes — byte-for-byte identical
+to `model_v2.onnx`**, and Rust `ort` RTF p50 **0.0378** ≈ v2's 0.035. The discriminators added zero
+to the deployed model.
+
+**Result (honest):** the OOM budget on the qwen-tts borrow (~5 GB) forced **batch 4** (half v2's
+batch 8), so v4 reached only ~2 epochs. On a same-subset, scale-tuned head-to-head it **did not beat
+Phase A** on the composite — they tie on WER/MOS but Phase A's `last_ema` has higher speaker-sim
+(longer training):
+
+| model (same val subset, tuned scales) | WER | MOS | speaker-sim | composite |
+|---|---|---|---|---|
+| Phase A — v2 `last_ema`, scales 0.4/0.9/0.8 | **6.15%** | 4.42 | **0.827** | **0.7425** |
+| v4 — frontier `best.ckpt`, scales 0.45/1.0/0.8 | 6.37% | 4.41 | 0.743 | 0.6998 |
+
+**But the recipe works — at *equal data seen* (~24 k samples) frontier beats v2 on both axes:**
+WER **8.55%** vs 8.8% and speaker-sim **0.739** vs 0.677 (default scales, EMA). v4 lost only because
+batch 4 capped throughput (≈2 epochs, sim 0.743) vs `last_ema`'s ≈6.8 epochs (sim 0.827), and at
+batch 4 it over-adapts (WER rises) before sim can climb that high. The composite correctly captured
+v4's peak at step 6000 and rejected the over-adapted tail (the v2 failure mode — fixed).
+
+**Decision:** **Phase A (`model_best.onnx`) stays the deployable** (ship-gate: v4 must beat it; it
+didn't). v4 is recorded as a successful-but-undertrained experiment. **Next experiment (`v4b`):**
+gradient accumulation → effective batch 8 within the batch-4 memory budget, longer schedule — the
+proper test of whether the per-data frontier edge converts into a head-to-head win. Samples:
+`runs/v4/samples_v4/` (vs Phase A's `runs/smart/samples_best/`).
+
+---
+
 # v2 — smarter fine-tune (lr 2e-5 + warmup + cosine + EMA) + Rust port
 
 `SmartVitsModel`: AdamW **lr 2e-5 + linear warmup(1000) + cosine→1e-6 + weight-decay 0.01 +

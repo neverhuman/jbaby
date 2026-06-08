@@ -33,3 +33,30 @@ fn percentile_is_monotonic_and_empty_safe() {
     assert!(percentile(&[], 50.0).is_nan());
     assert!(mean(&[]).is_nan());
 }
+
+/// The CLI exposes the single-shot `--text` path and the three inference-scale overrides.
+/// Running `--help` also validates the clap `Parser` derive (it panics at runtime if malformed).
+#[test]
+fn cli_exposes_text_and_scale_flags() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_jbaby-infer"))
+        .arg("--help")
+        .output()
+        .expect("run jbaby-infer --help");
+    assert!(out.status.success(), "--help should exit 0");
+    let help = String::from_utf8_lossy(&out.stdout);
+    for flag in ["--text", "--noise-scale", "--length-scale", "--noise-scale-w"] {
+        assert!(help.contains(flag), "help should mention {flag}:\n{help}");
+    }
+}
+
+/// Without `--text`, `--manifest` is required (we surface a clear error rather than panicking).
+#[test]
+fn manifest_required_without_text() {
+    // Provide the two required args (model/config) as dummy paths so we get past clap and hit the
+    // runtime check; the binary should fail (missing manifest) without `--text`.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_jbaby-infer"))
+        .args(["--model", "/nonexistent.onnx", "--config", "/nonexistent.json"])
+        .output()
+        .expect("run jbaby-infer");
+    assert!(!out.status.success(), "missing manifest (and no --text) should fail");
+}

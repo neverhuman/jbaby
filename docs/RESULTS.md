@@ -7,6 +7,69 @@ split (11,790 train / 1,310 held-out val), on one RTX 3090 shared with the live 
 
 ---
 
+# v3 — best overall on the fixed "low" architecture (no size increase)
+
+Goal: the best model across **all** KPIs **without growing the model** (still Piper "low", 16 kHz,
+192 channels, **~60.6 MB ONNX**). All selection uses one **composite objective** —
+*intelligible + natural first*: `0.40·WER + 0.35·MOS + 0.15·prosody + 0.10·speaker-sim`, with
+speaker-sim as a **floor gate** (disqualify < 0.72) and any reliability failure disqualifying. The
+same formula lives in Rust (`jbaby-kpi select`) and Python (`python/kpi/composite.py`).
+
+### Finding 1 — the saved per-step checkpoints are *not* what the curves showed
+The v2 KPI curves (WER 7.3% at the batch-6000 peak) were measured on the **EMA shadow** weights, but
+`ModelCheckpoint` saved the **live** weights. Re-scoring the actual exportable file tells a different
+story:
+
+| checkpoint (re-scored, live weights) | WER | MOS | speaker-sim |
+|---|---|---|---|
+| `jbaby-low-step=12000.ckpt` (live @ peak) | **16.3%** | 3.86 | 0.90 |
+| `last_ema.ckpt` (EMA @ end — the shipped model) | **10.1%** | 4.32 | 0.83 |
+
+The live weights are over-adapted (high speaker-sim, poor intelligibility); the only good *saved*
+model is `last_ema`. So re-selecting a per-step checkpoint is a dead end — they are all worse than
+what already ships. (Fixed for future runs: the v3 harness saves the **EMA-scored** `best.ckpt`.)
+
+### Finding 2 — checkpoint averaging ("model soup") did not recover it
+Averaging the live checkpoints (`python/inference/avg_checkpoints.py`, steps 2k–12k) stays in the
+over-adapted basin: **WER 15.7%, sim 0.90, composite 0.554** — worse than `last_ema`. A negative
+result worth recording; smoothing *after* the fact can't undo the live trajectory's over-adaptation.
+
+### Finding 3 — the win: inference-scale tuning (zero retrain, zero size)
+Piper's `noise_scale`/`length_scale`/`noise_w` shipped at stock defaults (0.667 / 1.0 / 0.8) and were
+never tuned. Sweeping them against the composite on held-out val (`python/inference/scale_sweep.py`)
+recovers intelligibility on the **already-shipped** `last_ema` model — for free:
+
+| scales (noise / length / noise_w) | WER | MOS | speaker-sim | composite |
+|---|---|---|---|---|
+| **0.667 / 1.0 / 0.8** (stock default) | 11.4% | 4.35 | 0.821 | 0.634 |
+| **0.5 / 0.95 / 0.8** (tuned winner) | **6.9%** | 4.37 | 0.820 | **0.725** |
+
+Lower sampling/duration noise sharpens the audio: **WER 11.4% → ~7%** with MOS and speaker-sim
+essentially unchanged and **0 reliability failures**, confirmed on a disjoint val subset. This is the
+v3 deployable: **`model_best.onnx`** = the `last_ema` generator (same 60.6 MB) re-exported with the
+tuned scales baked into its `config.json` `inference` block.
+
+### Run it / make a WAV to listen to
+```bash
+cargo build --release -p jbaby-infer
+target/release/jbaby-infer \
+  --model checkpoints/jbaby-low-v2/model_best.onnx \
+  --config checkpoints/jbaby-low-v2/model_best.onnx.json \
+  --text "Hello, this is my fine-tuned jbaby voice." \
+  --out-wavs ~/jbaby_samples --device cpu
+# → ~/jbaby_samples/utt_0.wav  (16 kHz mono; copy off and play)
+```
+A batch of held-out lines: add `--manifest data/val_manifest.jsonl --n 20` instead of `--text`.
+Pre-generated samples are in `runs/smart/samples_best/`.
+
+### Optional Phase B (regularized retrain — not run by default)
+The harness now supports a fix-the-root-cause retrain: composite-driven `best.ckpt` + early stopping
+(so the EMA peak is captured/saved, not the over-trained tail) and a `--c-mel` fidelity knob. It is
+**gated on a GPU borrow** of the shared RTX 3090 (kills the live qwen-tts service for hours), so it is
+left as an explicit, opt-in step — Phase A already ships a strictly better model.
+
+---
+
 # v2 — smarter fine-tune (lr 2e-5 + warmup + cosine + EMA) + Rust port
 
 `SmartVitsModel`: AdamW **lr 2e-5 + linear warmup(1000) + cosine→1e-6 + weight-decay 0.01 +
@@ -32,9 +95,14 @@ epochs). KPI (incl. predicted-MOS) every 1000 batches on EMA weights.
 | speaker-sim (final) | 0.90 | 0.83 (steadily 0.63→0.83) |
 
 In v1 WER **blew up to 20%** as the voice adapted; in v2 it **stays 7–10%** the whole run while
-speaker-sim climbs smoothly. Best all-round checkpoint ≈ step 12000 (batch 6000): WER 7.3% / spk
-0.744 / MOS 4.41 (`checkpoints/jbaby-low-v2/jbaby-low-step=12000.ckpt`). No audio augmentation:
-pitch/speed jitter of the target hurts single-speaker cloning, so it was deliberately skipped.
+speaker-sim climbs smoothly. No audio augmentation: pitch/speed jitter of the target hurts
+single-speaker cloning, so it was deliberately skipped.
+
+> **Caveat (corrected in v3):** the table above was measured on the **EMA** weights. The peak (batch
+> 6000 / step 12000, WER 7.3%) lived in the EMA shadow, which was only persisted at the end
+> (`last_ema.ckpt`); the per-step `jbaby-low-step=*.ckpt` files hold the noisier **live** weights and
+> re-score much worse (step 12000 live ≈ 16% WER). The genuinely-best *shippable* artifact is the
+> scale-tuned `last_ema` — see **v3** above.
 
 ### v2 final scorecard (EMA model, `runs/smart/final_eval.jsonl`, n=50, UTMOS)
 WER **10.1%** · CER 6.2% · **MOS 4.32 ± 0.18** · speaker-sim **0.828** · 0 failures.

@@ -24,9 +24,21 @@ struct Args {
     /// Piper voice config JSON (phoneme map + sample rate + inference scales)
     #[arg(long)]
     config: PathBuf,
-    /// val_manifest.jsonl (objects with a "text" field)
+    /// val_manifest.jsonl (objects with a "text" field). Required unless `--text` is given.
     #[arg(long)]
-    manifest: PathBuf,
+    manifest: Option<PathBuf>,
+    /// Single-shot: synthesize this one sentence to `<out_wavs>/utt_0.wav` and exit (no benchmark).
+    #[arg(long)]
+    text: Option<String>,
+    /// Override length scale (pacing; >1 slower). Defaults to the value in the config.
+    #[arg(long)]
+    length_scale: Option<f32>,
+    /// Override noise scale (sampling variability). Defaults to the value in the config.
+    #[arg(long)]
+    noise_scale: Option<f32>,
+    /// Override duration-predictor noise (noise_w). Defaults to the value in the config.
+    #[arg(long)]
+    noise_scale_w: Option<f32>,
     #[arg(long, default_value_t = 60)]
     n: usize,
     #[arg(long, default_value_t = 5)]
@@ -89,7 +101,40 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow!("ort: load onnx {:?}: {e}", args.model))?;
     let mut engine = Piper::from_session(session, model_config);
 
-    let items = read_items(&args.manifest, args.n + args.warmup)?;
+    // Single-shot mode: synthesize one sentence (any text) and write a WAV to listen to.
+    if let Some(text) = &args.text {
+        let dir = args.out_wavs.clone().unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&dir).with_context(|| format!("mkdir {dir:?}"))?;
+        let (samples, sr) = engine
+            .create(
+                text.as_str(),
+                false,
+                None::<i64>,
+                args.length_scale,
+                args.noise_scale,
+                args.noise_scale_w,
+            )
+            .map_err(|e| anyhow!("synth failed: {e}"))?;
+        let path = dir.join("utt_0.wav");
+        write_wav(&path, &samples, sr as u32)?;
+        let dur = samples.len() as f64 / (sr as f64);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "wrote": path.to_string_lossy(),
+                "sample_rate": sr,
+                "samples": samples.len(),
+                "duration_s": dur,
+            }))?
+        );
+        return Ok(());
+    }
+
+    let manifest = args
+        .manifest
+        .as_ref()
+        .ok_or_else(|| anyhow!("--manifest is required unless --text is given"))?;
+    let items = read_items(manifest, args.n + args.warmup)?;
     if items.is_empty() {
         return Err(anyhow!("no items found in manifest"));
     }
@@ -103,7 +148,14 @@ fn main() -> Result<()> {
     for (i, (id, text)) in items.iter().enumerate() {
         let t0 = Instant::now();
         let (samples, sr) = engine
-            .create(text.as_str(), false, None::<i64>, None::<f32>, None::<f32>, None::<f32>)
+            .create(
+                text.as_str(),
+                false,
+                None::<i64>,
+                args.length_scale,
+                args.noise_scale,
+                args.noise_scale_w,
+            )
             .map_err(|e| anyhow!("synth failed: {e}"))?;
         let dt = t0.elapsed().as_secs_f64();
         sample_rate = sr as u32;

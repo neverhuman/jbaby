@@ -30,6 +30,8 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import torch
+import torch.nn as nn
+from torch import autocast
 from torch.optim.lr_scheduler import LambdaLR
 from pytorch_lightning import Trainer, seed_everything
 from pytorch_lightning.callbacks import ModelCheckpoint
@@ -37,6 +39,7 @@ from pytorch_lightning.loggers import TensorBoardLogger
 from rich.console import Console
 
 from piper_train.vits.lightning import VitsModel
+from piper_train.vits.losses import discriminator_loss, feature_loss, generator_loss
 
 from common.metrics_io import JsonlWriter
 from callbacks.gpu_telemetry import GpuTelemetryCallback
@@ -85,6 +88,116 @@ class SmartVitsModel(VitsModel):
         return [opt_g, opt_d], [s_g, s_d]
 
 
+class FrontierVitsModel(SmartVitsModel):
+    """SmartVitsModel + frontier discriminators + multi-resolution STFT aux loss + MAS-noise warmup.
+
+    TRAINING-ONLY: the generator (``model_g``) is untouched, so the exported ONNX is byte-for-byte
+    the same architecture (same size, same inference speed). The extra discriminators
+    (``model_d_extra``) and the aux loss are discarded at inference; they only shape ``model_g``'s
+    learned weights via stronger gradients. The extras are stripped from saved checkpoints
+    (``on_save_checkpoint``) so export/eval — which reload as a base ``VitsModel`` with strict=True —
+    keep working. EMA stays generator-only.
+
+    Runtime knobs (set as attributes by the caller before fit, like SmartVitsModel's schedule attrs):
+    ``_c_stft``, ``_c_adv_extra``, ``_adv_warmup_batches``, ``_mas_noise``, ``_mas_noise_batches``.
+    """
+
+    def __init__(self, *args, use_mrd: bool = True, use_msstft: bool = True, **kwargs):
+        super().__init__(*args, **kwargs)  # base save_hyperparameters() captures only base args
+        from discriminators import MultiResolutionDiscriminator, MultiScaleSTFTDiscriminator
+        from losses import MultiResolutionSTFTLoss
+        from mas_noise import install_mas_noise_patch
+
+        extra = []
+        if use_mrd:
+            extra.append(MultiResolutionDiscriminator())
+        if use_msstft:
+            extra.append(MultiScaleSTFTDiscriminator())
+        self.model_d_extra = nn.ModuleList(extra)
+        self._stft_aux = MultiResolutionSTFTLoss()  # plain object, no params/buffers
+        # Runtime defaults (overridden by the caller).
+        self._c_stft = 2.0
+        self._c_adv_extra = 1.0
+        self._adv_warmup_batches = 500
+        self._mas_noise = 0.01
+        self._mas_noise_batches = 1500
+        self._frontier_seen = 0
+        install_mas_noise_patch()
+
+    def configure_optimizers(self):
+        lr = self.hparams.learning_rate
+        wd = getattr(self, "_weight_decay", 0.0)
+        warmup = int(getattr(self, "_warmup_steps", 1000))
+        total = max(warmup + 1, int(getattr(self, "_sched_total", 10000)))
+        min_ratio = max(1e-8, getattr(self, "_lr_min", 1e-6) / max(1e-12, lr))
+        opt_g = torch.optim.AdamW(self.model_g.parameters(), lr=lr, betas=self.hparams.betas,
+                                  eps=self.hparams.eps, weight_decay=wd)
+        # opt_d MUST own the extra discriminators' params: PL 1.7's toggle_optimizer freezes
+        # params not in the active optimizer, so extras left out would never train.
+        d_params = list(self.model_d.parameters())
+        for d in self.model_d_extra:
+            d_params += list(d.parameters())
+        opt_d = torch.optim.AdamW(d_params, lr=lr, betas=self.hparams.betas,
+                                  eps=self.hparams.eps, weight_decay=wd)
+        fn = _warmup_cosine(warmup, total, min_ratio)
+        s_g = {"scheduler": LambdaLR(opt_g, fn), "interval": "step", "frequency": 1}
+        s_d = {"scheduler": LambdaLR(opt_d, fn), "interval": "step", "frequency": 1}
+        return [opt_g, opt_d], [s_g, s_d]
+
+    def _adv_scale(self) -> float:
+        """Linear ramp of the extra-adversarial weight so a fresh strong D doesn't shock the G."""
+        r = min(1.0, self._frontier_seen / max(1, int(self._adv_warmup_batches)))
+        return float(self._c_adv_extra) * r
+
+    def _update_mas_noise(self) -> None:
+        from mas_noise import set_scale
+        if not self.training:
+            set_scale(0.0)
+            return
+        frac = max(0.0, 1.0 - self._frontier_seen / max(1, int(self._mas_noise_batches)))
+        set_scale(float(self._mas_noise) * frac)
+
+    def training_step_g(self, batch):
+        self._frontier_seen += 1
+        self._update_mas_noise()
+        base = super().training_step_g(batch)  # sets self._y, self._y_hat (graph intact)
+        if len(self.model_d_extra) == 0 and self._c_stft <= 0:
+            return base
+        y, y_hat = self._y, self._y_hat
+        scale = self._adv_scale()
+        with autocast(self.device.type, enabled=False):
+            yf, yhf = y.float(), y_hat.float()  # NOT detached -> grad flows to model_g
+            extra = yf.new_zeros(())
+            for d in self.model_d_extra:
+                _y_d_r, y_d_g, fmap_r, fmap_g = d(yf, yhf)
+                extra = extra + scale * (generator_loss(y_d_g)[0] + feature_loss(fmap_r, fmap_g))
+            if self._c_stft > 0:
+                extra = extra + self._c_stft * self._stft_aux(yf.squeeze(1), yhf.squeeze(1))
+            self.log("loss_gen_extra", extra)
+        return base + extra
+
+    def training_step_d(self, batch):
+        base = super().training_step_d(batch)  # reads self._y / self._y_hat
+        if len(self.model_d_extra) == 0:
+            return base
+        y, y_hat = self._y, self._y_hat
+        scale = self._adv_scale()
+        with autocast(self.device.type, enabled=False):
+            yf, yhf = y.float(), y_hat.detach().float()
+            extra = yf.new_zeros(())
+            for d in self.model_d_extra:
+                y_d_r, y_d_g, _fr, _fg = d(yf, yhf)
+                extra = extra + scale * discriminator_loss(y_d_r, y_d_g)[0]
+            self.log("loss_disc_extra", extra)
+        return base + extra
+
+    def on_save_checkpoint(self, checkpoint):
+        # Keep on-disk checkpoints base-VitsModel-shaped so export/eval load with strict=True.
+        sd = checkpoint.get("state_dict", {})
+        for k in [k for k in sd if k.startswith("model_d_extra.")]:
+            del sd[k]
+
+
 def parse_args():
     p = argparse.ArgumentParser(description="Fine-tune Piper low/16kHz on LJSpeech with KPI scorecard")
     p.add_argument("--dataset-dir", required=True, help="Preprocessed train dir (config.json + dataset.jsonl)")
@@ -101,6 +214,22 @@ def parse_args():
     p.add_argument("--lr-min", type=float, default=1e-6, help="Cosine floor LR (--smart)")
     p.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay (--smart)")
     p.add_argument("--ema", type=float, default=0.0, help="Generator EMA decay (0=off; recommend 0.9999 with --smart)")
+    p.add_argument("--c-mel", type=int, default=45, help="Mel reconstruction loss weight (B3: raise to favor fidelity/intelligibility)")
+    # v4 frontier-discriminator recipe (training-only; generator/ONNX unchanged). Implies --smart.
+    p.add_argument("--frontier", action="store_true",
+                   help="Add MRD + MS-STFT discriminators + multi-res STFT aux loss + MAS-noise (implies --smart)")
+    p.add_argument("--c-stft", type=float, default=2.0, help="Multi-resolution STFT aux-loss weight (--frontier)")
+    p.add_argument("--c-adv-extra", type=float, default=1.0, help="Weight on the extra discriminators' adv+FM (--frontier)")
+    p.add_argument("--adv-warmup-batches", type=int, default=500, help="Linear ramp for --c-adv-extra (--frontier)")
+    p.add_argument("--use-mrd", dest="use_mrd", action="store_true", default=True, help="Enable the multi-resolution STFT discriminator")
+    p.add_argument("--no-mrd", dest="use_mrd", action="store_false", help="Disable the MRD")
+    p.add_argument("--use-msstft", dest="use_msstft", action="store_true", default=True, help="Enable the multi-scale complex-STFT discriminator")
+    p.add_argument("--no-msstft", dest="use_msstft", action="store_false", help="Disable the MS-STFT discriminator")
+    p.add_argument("--mas-noise", type=float, default=0.01, help="Initial Gaussian-noise std for MAS warmup (--frontier; 0=off)")
+    p.add_argument("--mas-noise-batches", type=int, default=1500, help="Batches over which MAS noise anneals to 0 (--frontier)")
+    p.add_argument("--early-stop-patience", type=int, default=0,
+                   help="Stop after this many consecutive KPI validations with no composite improvement (0=off)")
+    p.add_argument("--min-delta", type=float, default=0.0, help="Minimum composite gain to count as an improvement")
     p.add_argument("--max-steps", type=int, default=6000, help="Trainer max optimizer steps (~2x batches)")
     p.add_argument("--max-epochs", type=int, default=-1, help="If >0, overrides --max-steps")
     p.add_argument("--val-every-batches", type=int, default=1000)
@@ -156,8 +285,9 @@ def main():
     sample_rate = int(config["audio"]["sample_rate"])
     dataset_path = os.path.join(args.dataset_dir, "dataset.jsonl")
 
-    ModelClass = SmartVitsModel if args.smart else VitsModel
-    model = ModelClass(
+    if args.frontier:
+        args.smart = True  # frontier always uses the warmup->cosine + EMA schedule
+    model_kwargs = dict(
         num_symbols=num_symbols,
         num_speakers=num_speakers,
         sample_rate=sample_rate,
@@ -169,9 +299,30 @@ def main():
         validation_split=0.0,          # our 10% holdout is external (KPI); train on all of proc_train
         num_test_examples=0,
         max_phoneme_ids=args.max_phoneme_ids,
+        c_mel=args.c_mel,
         **QUALITY_OVERRIDES[args.quality],
     )
+    if args.frontier:
+        ModelClass = FrontierVitsModel
+        model = FrontierVitsModel(use_mrd=args.use_mrd, use_msstft=args.use_msstft, **model_kwargs)
+    else:
+        ModelClass = SmartVitsModel if args.smart else VitsModel
+        model = ModelClass(**model_kwargs)
     load_finetune_weights(model, args.finetune_ckpt, console)
+    if args.c_mel != 45:
+        console.print(f"[cyan]B3:[/] mel loss weight c_mel={args.c_mel} (default 45)")
+    if args.frontier:
+        model._c_stft = args.c_stft
+        model._c_adv_extra = args.c_adv_extra
+        model._adv_warmup_batches = args.adv_warmup_batches
+        model._mas_noise = args.mas_noise
+        model._mas_noise_batches = args.mas_noise_batches
+        extras = [n for n, on in (("MRD", args.use_mrd), ("MS-STFT", args.use_msstft)) if on]
+        console.print(
+            f"[bold magenta]v4 frontier:[/] discriminators=[{'+'.join(extras) or 'none'}] "
+            f"c_stft={args.c_stft} c_adv_extra={args.c_adv_extra} (ramp {args.adv_warmup_batches}) "
+            f"mas_noise={args.mas_noise}->0 over {args.mas_noise_batches} (generator UNCHANGED)"
+        )
 
     train_size = len(model._train_dataset) if model._train_dataset is not None else 0
     batches_per_epoch = max(1, math.ceil(train_size / args.batch_size))
@@ -215,6 +366,8 @@ def main():
                 every_n_batches=args.val_every_batches, subset=args.val_subset,
                 telemetry=telemetry, model_sample_rate=sample_rate,
                 base_ckpt_path=args.finetune_ckpt, ema=ema,
+                checkpoint_dir=args.checkpoint_dir,
+                patience=args.early_stop_patience, min_delta=args.min_delta,
             ))
         except Exception as e:
             console.print(f"[red]KPI disabled (scorer init failed): {e}[/]")

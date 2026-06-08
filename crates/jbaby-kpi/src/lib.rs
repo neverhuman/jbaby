@@ -138,3 +138,107 @@ fn mean_std(xs: &[f64]) -> (f64, f64) {
     let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / xs.len() as f64;
     (mean, var.sqrt())
 }
+
+// ---------------------------------------------------------------------------
+// Composite "best overall" objective.
+//
+// Selecting which checkpoint / inference-scale cell is the best *overall* model needs a single
+// scalar that trades off the KPIs the way the user asked for: intelligible + natural first, with
+// speaker-similarity as a floor (not something to maximize) and any reliability failure fatal.
+// The Python selection path (scale sweep, v3 auto-checkpoint) uses the identical formula so all
+// three agree on "best".
+// ---------------------------------------------------------------------------
+
+/// Tunable weights + normalizers for the composite objective. `Default` matches the plan:
+/// 0.40 WER + 0.35 MOS + 0.15 prosody + 0.10 speaker-sim-above-floor.
+#[derive(Debug, Clone, Copy)]
+pub struct CompositeWeights {
+    pub w_wer: f64,
+    pub w_mos: f64,
+    pub w_prosody: f64,
+    pub w_sim: f64,
+    /// WER at which the intelligibility term hits 0 (WER 0 -> 1.0).
+    pub wer_ref: f64,
+    /// Speaker-sim floor: below this a candidate is disqualified.
+    pub sim_floor: f64,
+    /// Span above the floor over which the sim term ramps 0 -> 1.
+    pub sim_span: f64,
+    /// Hz of |f0_mean_delta_vs_ref| that saturates the F0 prosody penalty.
+    pub f0_delta_ref: f64,
+    /// |voiced_frac_delta_vs_ref| that saturates the voiced prosody penalty.
+    pub voiced_delta_ref: f64,
+}
+
+impl Default for CompositeWeights {
+    fn default() -> Self {
+        CompositeWeights {
+            w_wer: 0.40,
+            w_mos: 0.35,
+            w_prosody: 0.15,
+            w_sim: 0.10,
+            wer_ref: 0.20,
+            sim_floor: 0.72,
+            sim_span: 0.28,
+            f0_delta_ref: 50.0,
+            voiced_delta_ref: 0.30,
+        }
+    }
+}
+
+/// The KPI inputs the composite needs, pulled from a scorecard.
+#[derive(Debug, Clone, Copy)]
+pub struct CandidateMetrics {
+    pub wer: f64,
+    pub mos: f64,
+    pub speaker_sim: f64,
+    pub reliability_per_1000: f64,
+    pub f0_mean_delta_vs_ref: f64,
+    pub voiced_frac_delta_vs_ref: f64,
+}
+
+/// Prosody distance in [0, 1] from the reference (0 = matches reference pacing/pitch).
+pub fn prosody_distance(f0_mean_delta: f64, voiced_frac_delta: f64, w: &CompositeWeights) -> f64 {
+    let f0 = (f0_mean_delta.abs() / w.f0_delta_ref).min(1.0);
+    let voiced = (voiced_frac_delta.abs() / w.voiced_delta_ref).min(1.0);
+    (0.5 * f0 + 0.5 * voiced).clamp(0.0, 1.0)
+}
+
+/// Composite "best overall" score; returns `(score, disqualified)`. A disqualified candidate
+/// (reliability failure, or speaker-sim below the floor) still gets a score for transparency but
+/// must not be selected.
+pub fn composite_score(m: &CandidateMetrics, w: &CompositeWeights) -> (f64, bool) {
+    let disqualified = m.reliability_per_1000 > 0.0 || m.speaker_sim < w.sim_floor;
+    let intelligibility = 1.0 - (m.wer / w.wer_ref).min(1.0);
+    let naturalness = m.mos / 5.0;
+    let prosody =
+        1.0 - prosody_distance(m.f0_mean_delta_vs_ref, m.voiced_frac_delta_vs_ref, w);
+    let voice = ((m.speaker_sim - w.sim_floor) / w.sim_span).clamp(0.0, 1.0);
+    let score = w.w_wer * intelligibility
+        + w.w_mos * naturalness
+        + w.w_prosody * prosody
+        + w.w_sim * voice;
+    (score, disqualified)
+}
+
+/// Pull the composite inputs out of a scorecard JSON object (the `scorecard` field of a
+/// `runs/*/val.jsonl` row, or a standalone scorecard). Missing optional fields default to 0.
+pub fn metrics_from_scorecard(sc: &serde_json::Value) -> CandidateMetrics {
+    let f = |path: &[&str]| -> f64 {
+        let mut cur = sc;
+        for k in path {
+            match cur.get(k) {
+                Some(v) => cur = v,
+                None => return 0.0,
+            }
+        }
+        cur.as_f64().unwrap_or(0.0)
+    };
+    CandidateMetrics {
+        wer: f(&["fidelity", "wer"]),
+        mos: f(&["naturalness", "mos_pred_mean"]),
+        speaker_sim: f(&["speaker_sim", "cosine_mean"]),
+        reliability_per_1000: f(&["reliability", "per_1000"]),
+        f0_mean_delta_vs_ref: f(&["prosody", "f0_mean_delta_vs_ref"]),
+        voiced_frac_delta_vs_ref: f(&["prosody", "voiced_frac_delta_vs_ref"]),
+    }
+}

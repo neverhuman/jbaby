@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# jankurai baseline-aware pre-commit gate.
+# jankurai ratchet-aware pre-commit gate.
 #
-# Blocks a commit only if it introduces NEW hard findings (hard>0) or INCREASES the jankurai
-# cap count ABOVE the committed baseline in agent/jankurai-cap-baseline.txt. This is the
-# "aggressively reject commits that ADD caps/issues, so the agent can fix" gate — adapted to a
-# repo that legitimately starts with a non-zero baseline (Python-first; we ratchet the baseline
-# DOWN as caps are cleared, never up). Diff-scoped via `jankurai diff-audit` so unrelated WIP
-# isn't punished. Warm repos audit in a few seconds; a cold/slow repo degrades to ADVISORY past
-# the timeout so a commit never hangs. Writes ONLY to a temp dir.
-# Bypass intentionally: set JANKURAI_SKIP_HOOKS=1.
+# Blocks a commit that ADDS findings — i.e. introduces any NEW hard finding or any NEW cap relative
+# to the base ref. This is the "aggressively reject commits that add caps/issues so the agent can
+# fix" gate the project asked for. The authoritative signal is jankurai's own diff-audit ratchet
+# (`decision.ratchet.{new_hard_findings,new_caps}`): it answers exactly "did THIS change add
+# findings?", and — unlike an absolute cap count — does not wobble when the changed-fast scope
+# happens to surface pre-existing repo-level caps (security/CI/release evidence caps that only clear
+# with CI artifacts). When python3 or the JSON report is unavailable, we fall back to the older
+# heuristic: caps in the changed-fast scope must not exceed agent/jankurai-cap-baseline.txt (which
+# we ratchet DOWN as caps are cleared, never up). Diff-scoped so unrelated WIP isn't punished; a
+# cold/slow repo degrades to ADVISORY past the timeout so a commit never hangs. Writes ONLY to a
+# temp dir. Bypass intentionally: set JANKURAI_SKIP_HOOKS=1.
 set -uo pipefail
 [[ "${JANKURAI_SKIP_HOOKS:-0}" == "1" ]] && exit 0
 command -v jankurai >/dev/null 2>&1 || exit 0
@@ -35,6 +38,44 @@ summary="$(grep -oE 'hard=[0-9]+ caps=[0-9]+' "$out/log" | tail -1)"
 hard="$(sed -nE 's/.*hard=([0-9]+).*/\1/p' <<<"$summary")"; hard="${hard:-0}"
 caps="$(sed -nE 's/.*caps=([0-9]+).*/\1/p' <<<"$summary")"; caps="${caps:-0}"
 
+# Primary gate: jankurai's own diff-audit ratchet — did THIS change add hard findings or caps?
+counts=""
+if command -v python3 >/dev/null 2>&1 && [[ -f "$out/diff-score.json" ]]; then
+  counts="$(python3 - "$out/diff-score.json" "$out/ratchet.detail" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    r = (d.get("decision", {}) or {}).get("ratchet", {}) or {}
+    nc = r.get("new_caps") or []
+    nh = r.get("new_hard_findings") or []
+    nm = lambda x: x.get("rule", x) if isinstance(x, dict) else x
+    with open(sys.argv[2], "w") as f:
+        if nh:
+            f.write("    new hard findings: " + ", ".join(str(nm(x)) for x in nh) + "\n")
+        if nc:
+            f.write("    new caps: " + ", ".join(str(nm(x)) for x in nc) + "\n")
+    print(f"{len(nh)} {len(nc)}")
+except Exception:
+    sys.exit(3)
+PY
+)" || counts=""
+fi
+
+if [[ -n "$counts" ]]; then
+  new_hard="${counts% *}"; new_caps="${counts#* }"
+  if [[ "$new_hard" -gt 0 || "$new_caps" -gt 0 ]]; then
+    echo "" >&2
+    echo "✗ jankurai gate BLOCKED this commit (it ADDS findings vs $base)." >&2
+    [[ -s "$out/ratchet.detail" ]] && cat "$out/ratchet.detail" >&2
+    [[ -s "$out/diff-score.md" ]] && { echo "  --- jankurai diff-audit (top) ---" >&2; sed -n '1,22p' "$out/diff-score.md" >&2; }
+    echo "  → fix the new findings, or set JANKURAI_SKIP_HOOKS=1 to bypass intentionally." >&2
+    exit 1
+  fi
+  echo "✓ jankurai gate OK: no new hard findings / caps vs $base (scope caps=$caps, baseline $baseline)" >&2
+  exit 0
+fi
+
+# Fallback (no python3 / no JSON): older absolute-count heuristic vs the committed baseline.
 if [[ "$hard" -gt 0 || "$caps" -gt "$baseline" ]]; then
   echo "" >&2
   echo "✗ jankurai gate BLOCKED this commit." >&2
@@ -45,5 +86,5 @@ if [[ "$hard" -gt 0 || "$caps" -gt "$baseline" ]]; then
   echo "    or set JANKURAI_SKIP_HOOKS=1 to bypass intentionally." >&2
   exit 1
 fi
-echo "✓ jankurai gate OK: hard=$hard caps=$caps (baseline $baseline)" >&2
+echo "✓ jankurai gate OK (fallback): hard=$hard caps=$caps (baseline $baseline)" >&2
 exit 0

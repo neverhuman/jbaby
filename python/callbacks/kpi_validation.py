@@ -18,6 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from common.metrics_io import JsonlWriter, iso_now
+from kpi.composite import composite_from_scorecard
 from synth import load_ref_wav, synth_one
 
 
@@ -35,6 +36,9 @@ class KpiValidationCallback(Callback):
         base_ckpt_path: Optional[str] = None,
         run_at_start: bool = True,
         ema=None,
+        checkpoint_dir: Optional[str] = None,
+        patience: int = 0,
+        min_delta: float = 0.0,
     ):
         self.console = console
         self.w = val_writer
@@ -47,6 +51,16 @@ class KpiValidationCallback(Callback):
         self.ema = ema
         self.run_at_start = run_at_start
         self.batch_count = 0
+        # B1/B2: composite-driven best-checkpoint selection + early stopping. When checkpoint_dir
+        # is set, we save best.ckpt (+ best.json) whenever the composite "best overall" improves,
+        # so we ship the genuine peak — not the over-trained tail. patience>0 stops training after
+        # that many consecutive validations with no eligible improvement.
+        self.checkpoint_dir = checkpoint_dir
+        self.patience = int(patience)
+        self.min_delta = float(min_delta)
+        self.best_score: Optional[float] = None
+        self.best_tag: Optional[str] = None
+        self.no_improve = 0
         try:
             import psutil  # noqa: F401
             self._psutil = psutil
@@ -100,6 +114,11 @@ class KpiValidationCallback(Callback):
             }
             self.w.append(rec)
             self._print(scorecard, tag, rec["global_step"])
+            # B1/B2: composite best-checkpoint + early stopping. Done here (inside the try, before
+            # the finally restores live weights) so the saved best.ckpt holds the *scored* weights —
+            # i.e. the EMA-smoothed generator when EMA is active. The frozen baseline is never saved.
+            if tag != "baseline@1":
+                self._maybe_select(trainer, rec, scorecard)
         except Exception as e:  # never kill training on a KPI hiccup
             self.console.print(f"[red]KPI validation failed ({tag}): {e}[/]")
         finally:
@@ -107,6 +126,59 @@ class KpiValidationCallback(Callback):
                 self.ema.restore(pl_module)
             if was_training:
                 pl_module.train()
+
+    def _maybe_select(self, trainer, rec: Dict[str, Any], scorecard: Dict[str, Any]) -> None:
+        comp = composite_from_scorecard(scorecard)
+        score, dq = comp["score"], comp["disqualified"]
+        tag = rec["tag"]
+        if dq:
+            self.console.print(
+                f"[dim]composite {score:.4f} ({tag}) — disqualified "
+                f"(sim<{0.72:g} or reliability failure); not eligible[/]"
+            )
+            self.no_improve += 1
+        elif self.best_score is None or score > self.best_score + self.min_delta:
+            prev = "—" if self.best_score is None else f"{self.best_score:.4f}"
+            self.best_score, self.best_tag, self.no_improve = score, tag, 0
+            self.console.print(
+                f"[bold green]composite {score:.4f} ({tag}) — new best[/] (was {prev})"
+            )
+            self._save_best(trainer, rec, comp)
+        else:
+            self.no_improve += 1
+            self.console.print(
+                f"[yellow]composite {score:.4f} ({tag}) — no improvement "
+                f"({self.no_improve}/{self.patience if self.patience else '∞'}, best {self.best_score:.4f})[/]"
+            )
+        # Only early-stop once we actually have an eligible best to fall back on — otherwise keep
+        # training to find one (a run that is all-disqualified so far must not stop early).
+        if self.patience and self.best_score is not None and self.no_improve >= self.patience:
+            self.console.print(
+                f"[bold magenta]early stop:[/] composite has not improved for {self.no_improve} "
+                f"validations (best {self.best_score:.4f} @ {self.best_tag}); stopping."
+            )
+            trainer.should_stop = True
+
+    def _save_best(self, trainer, rec: Dict[str, Any], comp: Dict[str, Any]) -> None:
+        if not self.checkpoint_dir:
+            return
+        try:
+            os.makedirs(self.checkpoint_dir, exist_ok=True)
+            ckpt_path = os.path.join(self.checkpoint_dir, "best.ckpt")
+            trainer.save_checkpoint(ckpt_path)
+            meta = {
+                "tag": rec["tag"],
+                "global_step": rec["global_step"],
+                "batch": rec["batch"],
+                "composite": comp,
+                "ema": bool(rec["scorecard"].get("runtime", {}).get("ema")),
+                "scorecard": rec["scorecard"],
+            }
+            with open(os.path.join(self.checkpoint_dir, "best.json"), "w", encoding="utf-8") as f:
+                import json as _json
+                _json.dump(meta, f, indent=2, default=str)
+        except (OSError, RuntimeError) as e:
+            self.console.print(f"[red]failed to save best.ckpt: {e}[/]")
 
     def _runtime(self, pl_module) -> Dict[str, Any]:
         rt: Dict[str, Any] = {}

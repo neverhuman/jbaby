@@ -1,0 +1,52 @@
+# Agent-friendly exception surface for jbaby. Each error kind documents purpose/reason/fixes so an
+# agent inspects and repairs the cause instead of bypassing the guard. Modeled on the jankurai
+# standard (see jeryu/agent/exceptions.toml).
+[exception_surface]
+owner = "jbaby"
+docs_url = "docs/errors.md"
+required_fields = ["purpose", "reason", "common_fixes", "docs_url", "repair_hint"]
+rerun = "bash setup/build_rust.sh && cargo test --manifest-path Cargo.toml"
+
+[[error_kind]]
+name = "gpu_unavailable"
+purpose = "query GPU telemetry via NVML"
+reason = "NVML is unavailable or the NVIDIA driver is not reachable in this environment"
+common_fixes = [
+  "confirm the NVIDIA driver + libnvidia-ml are present",
+  "run on a GPU host (telemetry degrades to a clean error, never a panic)",
+]
+docs_url = "docs/errors.md#gpu-unavailable"
+repair_hint = "rerun `jbaby gpu`; cargo test -p jbaby-gpu"
+
+[[error_kind]]
+name = "model_load_failed"
+purpose = "load a Piper ONNX voice for inference"
+reason = "the .onnx model or its config could not be opened/parsed by ort/piper-rs"
+common_fixes = [
+  "verify the exported model.onnx + config.json paths",
+  "re-export via `python -m piper_train.export_onnx`",
+]
+docs_url = "docs/errors.md#model-load-failed"
+repair_hint = "rerun jbaby-infer with --model/--config; cargo test -p jbaby-infer"
+
+[[error_kind]]
+name = "phonemization_failed"
+purpose = "phonemize text via espeak-ng during synthesis"
+reason = "the espeak-ng-data directory was not found"
+common_fixes = [
+  "set PIPER_ESPEAKNG_DATA_DIRECTORY to the directory containing espeak-ng-data",
+  "pass --espeak-data to jbaby-infer",
+]
+docs_url = "docs/errors.md#phonemization-failed"
+repair_hint = "rerun jbaby-infer with --espeak-data pointing at espeak-ng-data's parent"
+
+[[error_kind]]
+name = "manifest_invalid"
+purpose = "read the val manifest / metrics JSONL"
+reason = "a JSONL line was missing required fields or was not valid JSON"
+common_fixes = [
+  "validate the manifest schema (id / text / ref_wav_16k)",
+  "regenerate via python/data_prep.py",
+]
+docs_url = "docs/errors.md#manifest-invalid"
+repair_hint = "rerun jbaby-kpi; cargo test -p jbaby-kpi"

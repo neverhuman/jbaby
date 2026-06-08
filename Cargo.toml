@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/jbaby-gpu", "crates/jbaby-cli"]
+members = ["crates/jbaby-gpu", "crates/jbaby-cli", "crates/jbaby-infer"]
 resolver = "2"
 
 [workspace.package]

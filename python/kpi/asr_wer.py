@@ -31,19 +31,26 @@ ASR_SAMPLE_RATE = 16000
 _PUNCT_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
 _WS_RE = re.compile(r"\s+")
 
+# Spoken-form expansion of common abbreviations so e.g. a reference "Mr." (-> "mr") matches an ASR
+# that transcribes the *audio* as "mister". Applied SYMMETRICALLY to ref + hyp, so it only ever
+# removes a false substitution and never inflates the WER (or the floor-normalized ratio). Kept
+# conservative — only unambiguous, high-frequency titles (LJSpeech: mr 212, mrs 225, dr 57, etc 16).
+# Ambiguous ones (st=saint/street, no=number/no) are deliberately excluded.
+_ABBREV = {"mr": "mister", "mrs": "missus", "dr": "doctor", "etc": "etcetera"}
+
 
 def normalize_text(text: str) -> str:
-    """Lowercase, strip punctuation, and collapse whitespace.
+    """Lowercase, strip punctuation, expand common spoken abbreviations, collapse whitespace.
 
-    Used for both reference and hypothesis prior to error-rate computation so
-    that ASR punctuation/casing choices do not inflate the error rates.
+    Used for both reference and hypothesis prior to error-rate computation so that ASR
+    punctuation/casing/abbreviation-spelling choices do not inflate the error rates. (Numbers are
+    already word-expanded upstream in data_prep via LJSpeech's normalized_text.)
     """
     if not text:
         return ""
     text = text.lower()
     text = _PUNCT_RE.sub(" ", text)
-    text = _WS_RE.sub(" ", text)
-    return text.strip()
+    return " ".join(_ABBREV.get(t, t) for t in text.split()).strip()
 
 
 # --------------------------------------------------------------------------- #

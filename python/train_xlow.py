@@ -78,7 +78,10 @@ class SmartVitsModel(VitsModel):
         warmup = int(getattr(self, "_warmup_steps", 1000))
         total = max(warmup + 1, int(getattr(self, "_sched_total", 10000)))
         min_ratio = max(1e-8, getattr(self, "_lr_min", 1e-6) / max(1e-12, lr))
-        opt_g = torch.optim.AdamW(self.model_g.parameters(), lr=lr, betas=self.hparams.betas,
+        # Partial-freeze (v6): opt_g owns only TRAINABLE generator params, so frozen submodules
+        # (e.g. enc_p) get no AdamW state and no weight decay. Frozen via requires_grad_ in main().
+        g_params = [p for p in self.model_g.parameters() if p.requires_grad]
+        opt_g = torch.optim.AdamW(g_params, lr=lr, betas=self.hparams.betas,
                                   eps=self.hparams.eps, weight_decay=wd)
         opt_d = torch.optim.AdamW(self.model_d.parameters(), lr=lr, betas=self.hparams.betas,
                                   eps=self.hparams.eps, weight_decay=wd)
@@ -130,7 +133,9 @@ class FrontierVitsModel(SmartVitsModel):
         warmup = int(getattr(self, "_warmup_steps", 1000))
         total = max(warmup + 1, int(getattr(self, "_sched_total", 10000)))
         min_ratio = max(1e-8, getattr(self, "_lr_min", 1e-6) / max(1e-12, lr))
-        opt_g = torch.optim.AdamW(self.model_g.parameters(), lr=lr, betas=self.hparams.betas,
+        # Partial-freeze (v6): only trainable generator params (frozen enc_p etc. excluded).
+        g_params = [p for p in self.model_g.parameters() if p.requires_grad]
+        opt_g = torch.optim.AdamW(g_params, lr=lr, betas=self.hparams.betas,
                                   eps=self.hparams.eps, weight_decay=wd)
         # opt_d MUST own the extra discriminators' params: PL 1.7's toggle_optimizer freezes
         # params not in the active optimizer, so extras left out would never train.
@@ -217,6 +222,10 @@ def parse_args():
     p.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay (--smart)")
     p.add_argument("--ema", type=float, default=0.0, help="Generator EMA decay (0=off; recommend 0.9999 with --smart)")
     p.add_argument("--c-mel", type=int, default=45, help="Mel reconstruction loss weight (B3: raise to favor fidelity/intelligibility)")
+    # v6: partial-freeze to decouple intelligibility (frozen linguistic pathway) from speaker adaptation.
+    p.add_argument("--freeze", default="none",
+                   choices=["none", "enc_p", "enc_p+flow", "enc_p+flow+dp"],
+                   help="Freeze generator submodules (keep lessac's intelligible prior; adapt only the decoder/speaker path)")
     # v4 frontier-discriminator recipe (training-only; generator/ONNX unchanged). Implies --smart.
     p.add_argument("--frontier", action="store_true",
                    help="Add MRD + MS-STFT discriminators + multi-res STFT aux loss + MAS-noise (implies --smart)")
@@ -311,6 +320,23 @@ def main():
         ModelClass = SmartVitsModel if args.smart else VitsModel
         model = ModelClass(**model_kwargs)
     load_finetune_weights(model, args.finetune_ckpt, console)
+    if args.freeze != "none":
+        # Decouple intelligibility from speaker: freeze the linguistic pathway (warm-started from
+        # the highly-intelligible lessac prior) and adapt only the decoder/speaker path. opt_g is
+        # filtered to requires_grad params in configure_optimizers.
+        freeze_mods = {"enc_p": ["enc_p"], "enc_p+flow": ["enc_p", "flow"],
+                       "enc_p+flow+dp": ["enc_p", "flow", "dp"]}[args.freeze]
+        frozen = 0
+        for name in freeze_mods:
+            mod = getattr(model.model_g, name, None)
+            if mod is not None:
+                for prm in mod.parameters():
+                    prm.requires_grad_(False)
+                    frozen += prm.numel()
+        trainable = sum(p.numel() for p in model.model_g.parameters() if p.requires_grad)
+        console.print(f"[bold magenta]v6 freeze:[/] [{args.freeze}] frozen {frozen/1e6:.2f}M; "
+                      f"trainable generator {trainable/1e6:.2f}M (decouple intelligibility<-frozen prior, "
+                      f"speaker<-decoder)")
     if args.c_mel != 45:
         console.print(f"[cyan]B3:[/] mel loss weight c_mel={args.c_mel} (default 45)")
     if args.frontier:

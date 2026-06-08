@@ -207,6 +207,8 @@ def parse_args():
     p.add_argument("--checkpoint-dir", default=os.path.join(HERE, "..", "checkpoints", "jbaby-low"))
     p.add_argument("--quality", default="default", choices=list(QUALITY_OVERRIDES))
     p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--accumulate-grad-batches", type=int, default=1,
+                   help="Gradient accumulation: effective batch = batch-size x this (memory of batch-size)")
     p.add_argument("--learning-rate", type=float, default=2e-4)
     p.add_argument("--smart", action="store_true",
                    help="Fine-tune schedule: AdamW + linear warmup -> cosine decay + weight decay (+ EMA via --ema)")
@@ -331,8 +333,13 @@ def main():
         total_batches = batches_per_epoch * args.max_epochs
 
     if args.smart:
-        # scheduler horizon is in *batches* (each of the 2 schedulers steps once per batch).
-        sched_total = total_batches if total_batches else max(1, args.max_steps // 2)
+        # The LambdaLR (interval:"step") steps once per OPTIMIZER step. Without accumulation that is
+        # once per batch; with accumulate_grad_batches=A it is once per A batches. So the cosine
+        # horizon (in optimizer steps) is (micro-batches / A) — divide by accum or the decay finishes
+        # at the wrong point.
+        accum = max(1, args.accumulate_grad_batches)
+        sched_total = (total_batches if total_batches else max(1, args.max_steps // 2)) // accum
+        sched_total = max(args.warmup_steps + 1, sched_total)
         model._warmup_steps = args.warmup_steps
         model._sched_total = sched_total
         model._lr_min = args.lr_min
@@ -392,6 +399,7 @@ def main():
         log_every_n_steps=10,
         default_root_dir=runs_dir,
         limit_train_batches=args.limit_train_batches,
+        accumulate_grad_batches=max(1, args.accumulate_grad_batches),
     )
     if args.grad_clip:
         trainer_kwargs["gradient_clip_val"] = args.grad_clip

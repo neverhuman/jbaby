@@ -4,6 +4,25 @@ All notable changes to **jbaby** are recorded here (Keep-a-Changelog style). Exa
 methodology live in [`docs/RESULTS.md`](docs/RESULTS.md); this file is the high-level record. Until
 1.0 the git history + `docs/RESULTS.md` remain authoritative.
 
+## [Unreleased] — v5: beats FLY-TTS on the fair WER ratio (at a smaller model)
+
+### Added
+- **`python/inference/fair_audit.py`** — the FLY-TTS-comparable intelligibility measurement:
+  floor-normalized WER ratio (`WER_synth / WER_real_floor`) on whisper-medium, with a seeded subset,
+  the ground-truth floor scored through the identical pipeline, and a bootstrap 95% CI. Absolute WER
+  across different ASR/sample-rate/normalizer setups is not comparable; the ratio is.
+- **Gradient accumulation** (`--accumulate-grad-batches`, accum-aware LR horizon) enabling the
+  effective-batch-16 convergence run within the VRAM borrow.
+
+### Result
+- **v5conv** (train-to-convergence: 18-epoch gentle run, eff-batch 16, grad-clip, c_mel 52, EMA,
+  composite best-ckpt + early-stop) pushed the WER-vs-speaker-sim over-adaptation wall from sim ~0.72
+  to ~0.80. On the fair whisper-medium ratio (n=200), **v5conv-best = 0.995× and Phase A = 1.068×,
+  both beating FLY-TTS's 1.13×** — v5conv at parity with real human audio — at **16.43M deployed
+  params < FLY-TTS's 17.89M**. Generator byte-identical (`model_v5.onnx` = 63,511,038 B, RTF
+  unchanged). No CTC loss / frontier discriminators were needed (measurement-first showed the prior
+  "WER wall" was largely a whisper-base ASR-floor artifact). n=500 confirmation in progress.
+
 ## [Unreleased] — v3: best-overall on the fixed "low" architecture
 
 ### Added

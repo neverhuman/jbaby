@@ -34,6 +34,7 @@ class KpiValidationCallback(Callback):
         model_sample_rate: int = 16000,
         base_ckpt_path: Optional[str] = None,
         run_at_start: bool = True,
+        ema=None,
     ):
         self.console = console
         self.w = val_writer
@@ -43,6 +44,7 @@ class KpiValidationCallback(Callback):
         self.telemetry = telemetry
         self.sr = model_sample_rate
         self.base_ckpt_path = base_ckpt_path
+        self.ema = ema
         self.run_at_start = run_at_start
         self.batch_count = 0
         try:
@@ -66,9 +68,12 @@ class KpiValidationCallback(Callback):
     def _run(self, trainer, pl_module, tag: str):
         if not self.val_items:
             return
+        was_training = pl_module.training
+        applied_ema = False
         try:
-            was_training = pl_module.training
             pl_module.eval()
+            if self.ema is not None:
+                applied_ema = self.ema.store_and_copy(pl_module)  # synthesize with EMA weights
             device = pl_module.device
             items = []
             for it in self.val_items:
@@ -85,6 +90,7 @@ class KpiValidationCallback(Callback):
                 })
             scorecard = self.scorer.score(items)
             scorecard["runtime"] = self._runtime(pl_module)
+            scorecard["runtime"]["ema"] = bool(applied_ema)
             rec = {
                 "t": iso_now(),
                 "global_step": int(getattr(trainer, "global_step", 0)),
@@ -94,14 +100,13 @@ class KpiValidationCallback(Callback):
             }
             self.w.append(rec)
             self._print(scorecard, tag, rec["global_step"])
-            if was_training:
-                pl_module.train()
         except Exception as e:  # never kill training on a KPI hiccup
             self.console.print(f"[red]KPI validation failed ({tag}): {e}[/]")
-            try:
+        finally:
+            if applied_ema and self.ema is not None:
+                self.ema.restore(pl_module)
+            if was_training:
                 pl_module.train()
-            except Exception:
-                pass
 
     def _runtime(self, pl_module) -> Dict[str, Any]:
         rt: Dict[str, Any] = {}

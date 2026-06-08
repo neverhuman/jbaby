@@ -1,0 +1,25 @@
+[package]
+name = "jbaby-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "jbaby — Rust CLI/TUI orchestrator + telemetry for Piper fine-tuning"
+
+[lib]
+name = "jbaby_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jbaby"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossterm.workspace = true
+jbaby-gpu = { path = "../jbaby-gpu" }
+
+[dev-dependencies]
+proptest.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "jbaby-gpu"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "GPU telemetry (NVML) for jbaby — per-process, co-tenant aware"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+nvml-wrapper.workspace = true

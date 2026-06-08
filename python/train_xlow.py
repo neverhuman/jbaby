@@ -30,6 +30,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import torch
+from torch.optim.lr_scheduler import LambdaLR
 from pytorch_lightning import Trainer, seed_everything
 from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.loggers import TensorBoardLogger
@@ -41,6 +42,7 @@ from common.metrics_io import JsonlWriter
 from callbacks.gpu_telemetry import GpuTelemetryCallback
 from callbacks.progress import TrainProgressCallback
 from callbacks.kpi_validation import KpiValidationCallback
+from callbacks.ema import EmaCallback
 from synth import load_val_items
 
 # x-low overrides match piper_train/__main__.py; "default" matches the lessac-low base.
@@ -48,6 +50,39 @@ QUALITY_OVERRIDES = {
     "default": {},
     "x-low": {"hidden_channels": 96, "inter_channels": 96, "filter_channels": 384},
 }
+
+
+def _warmup_cosine(warmup: int, total: int, min_ratio: float):
+    """LR multiplier: linear warmup over `warmup` steps, then cosine decay to `min_ratio`."""
+    def fn(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / max(1, warmup)
+        prog = min(1.0, (step - warmup) / max(1, total - warmup))
+        return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog))
+    return fn
+
+
+class SmartVitsModel(VitsModel):
+    """VitsModel with a fine-tune-appropriate schedule. Base piper uses AdamW + ExponentialLR
+    from step 0 with no warmup (a from-scratch schedule); for fine-tuning we want a lower LR,
+    a short linear warmup, cosine decay, and weight decay. Schedule params are set as attributes
+    by the caller before fit: _warmup_steps, _sched_total (in batches), _lr_min, _weight_decay.
+    Pairs with EmaCallback for generator weight averaging."""
+
+    def configure_optimizers(self):
+        lr = self.hparams.learning_rate
+        wd = getattr(self, "_weight_decay", 0.0)
+        warmup = int(getattr(self, "_warmup_steps", 1000))
+        total = max(warmup + 1, int(getattr(self, "_sched_total", 10000)))
+        min_ratio = max(1e-8, getattr(self, "_lr_min", 1e-6) / max(1e-12, lr))
+        opt_g = torch.optim.AdamW(self.model_g.parameters(), lr=lr, betas=self.hparams.betas,
+                                  eps=self.hparams.eps, weight_decay=wd)
+        opt_d = torch.optim.AdamW(self.model_d.parameters(), lr=lr, betas=self.hparams.betas,
+                                  eps=self.hparams.eps, weight_decay=wd)
+        fn = _warmup_cosine(warmup, total, min_ratio)
+        s_g = {"scheduler": LambdaLR(opt_g, fn), "interval": "step", "frequency": 1}
+        s_d = {"scheduler": LambdaLR(opt_d, fn), "interval": "step", "frequency": 1}
+        return [opt_g, opt_d], [s_g, s_d]
 
 
 def parse_args():
@@ -60,6 +95,12 @@ def parse_args():
     p.add_argument("--quality", default="default", choices=list(QUALITY_OVERRIDES))
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--learning-rate", type=float, default=2e-4)
+    p.add_argument("--smart", action="store_true",
+                   help="Fine-tune schedule: AdamW + linear warmup -> cosine decay + weight decay (+ EMA via --ema)")
+    p.add_argument("--warmup-steps", type=int, default=1000, help="Warmup length in batches (--smart)")
+    p.add_argument("--lr-min", type=float, default=1e-6, help="Cosine floor LR (--smart)")
+    p.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay (--smart)")
+    p.add_argument("--ema", type=float, default=0.0, help="Generator EMA decay (0=off; recommend 0.9999 with --smart)")
     p.add_argument("--max-steps", type=int, default=6000, help="Trainer max optimizer steps (~2x batches)")
     p.add_argument("--max-epochs", type=int, default=-1, help="If >0, overrides --max-steps")
     p.add_argument("--val-every-batches", type=int, default=1000)
@@ -115,7 +156,8 @@ def main():
     sample_rate = int(config["audio"]["sample_rate"])
     dataset_path = os.path.join(args.dataset_dir, "dataset.jsonl")
 
-    model = VitsModel(
+    ModelClass = SmartVitsModel if args.smart else VitsModel
+    model = ModelClass(
         num_symbols=num_symbols,
         num_speakers=num_speakers,
         sample_rate=sample_rate,
@@ -137,6 +179,17 @@ def main():
     if args.max_epochs > 0:
         total_batches = batches_per_epoch * args.max_epochs
 
+    if args.smart:
+        # scheduler horizon is in *batches* (each of the 2 schedulers steps once per batch).
+        sched_total = total_batches if total_batches else max(1, args.max_steps // 2)
+        model._warmup_steps = args.warmup_steps
+        model._sched_total = sched_total
+        model._lr_min = args.lr_min
+        model._weight_decay = args.weight_decay
+        console.print(f"[cyan]smart schedule[/] lr={args.learning_rate:g} warmup={args.warmup_steps} "
+                      f"cosine->{args.lr_min:g} over ~{sched_total} batches, wd={args.weight_decay}, "
+                      f"ema={args.ema or 'off'}")
+
     # writers + telemetry
     train_writer = JsonlWriter(os.path.join(runs_dir, "train.jsonl"))
     val_writer = JsonlWriter(os.path.join(runs_dir, "val.jsonl"))
@@ -146,6 +199,10 @@ def main():
         display_every=args.display_every, total_batches=total_batches,
     )
     callbacks = [telemetry, progress]
+
+    ema = EmaCallback(decay=args.ema) if (args.ema and args.ema > 0) else None
+    if ema is not None:
+        callbacks.append(ema)  # before KPI so the shadow is updated before KPI synth
 
     if not args.no_kpi:
         try:
@@ -157,7 +214,7 @@ def main():
                 console, val_writer, scorer, val_items,
                 every_n_batches=args.val_every_batches, subset=args.val_subset,
                 telemetry=telemetry, model_sample_rate=sample_rate,
-                base_ckpt_path=args.finetune_ckpt,
+                base_ckpt_path=args.finetune_ckpt, ema=ema,
             ))
         except Exception as e:
             console.print(f"[red]KPI disabled (scorer init failed): {e}[/]")

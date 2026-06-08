@@ -1,0 +1,25 @@
+[workspace]
+members = ["crates/jbaby-gpu", "crates/jbaby-cli"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+# Pins mirror the proven jmcp-talk stack (ort+cuda Piper inference) so jbaby-infer/jbaby-kpi
+# (added later) build the same way. Only crates that opt in pull the heavy ort/piper-rs deps.
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+crossterm = "0.27"
+ratatui = "0.26"
+nvml-wrapper = "0.10"
+ort = { version = "=2.0.0-rc.12", features = ["cuda"] }
+piper-rs = { version = "0.2.0", default-features = false }
+hound = "3"
+chrono = { version = "0.4", features = ["serde"] }
+proptest = "1"

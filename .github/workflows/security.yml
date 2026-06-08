@@ -1,0 +1,41 @@
+name: security-and-supply-chain
+
+# Real, locally-reproducible security lane (mirrored by ops/ci/security.sh): blocking secret
+# scanning + dependency advisory audit (cargo audit, pip-audit). Action refs are pinned to commit
+# SHAs and scans are blocking (no cosmetic / non-blocking checks).
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-and-supply-chain-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security:
+    name: security lane
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Ensure pinned jankurai on PATH
+        run: bash ops/ci/ensure-jankurai.sh
+      - name: Security + supply-chain lane (secret scan + dependency audit)
+        run: |
+          jankurai security run . --script ./ops/ci/security.sh --strict \
+            --out target/jankurai/security/evidence.json --profile ci
+      - name: Upload security evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: security-evidence
+          path: target/jankurai/security/**
+          if-no-files-found: warn

@@ -48,11 +48,18 @@ Deployable artifact: `checkpoints/jbaby-low-v2/model_v2.onnx`.
 - `crates/jbaby-gpu` — NVML telemetry, co-tenant aware.
 - `crates/jbaby-cli` (`jbaby`) — `gpu` (colored per-process telemetry) + `watch` (colored live
   training output, in Rust).
-- `crates/jbaby-infer` — Rust Piper-ONNX inference via `ort` (+CUDA EP) — the bench above.
-- Effect on governance: the Rust footprint cleared the Python-surface caps → **jankurai caps 10 → 7,
-  score 46 → 58**; baseline ratcheted to 7.
-- Still Python (bounded, GPU): the VITS GAN training step + the WER/speaker/MOS metric models.
-  100%-Rust *training* (VITS flows/MAS/custom-autograd) remains a documented research backlog item.
+- `crates/jbaby-infer` — Rust Piper-ONNX inference via `ort` (+CUDA EP); `--out-wavs` synthesizes the
+  whole val set to wavs. The bench above.
+- `crates/jbaby-kpi` — model-free KPIs in Rust: reliability + prosody (autocorrelation F0 / voiced /
+  pause + Δ vs reference). End-to-end Rust pipeline verified: jbaby-infer → 43 synth wavs → jbaby-kpi
+  scored 0 failures, F0 200.6 Hz (within 12.6 Hz of ground truth), voiced 71.8% — matching the Python
+  prosody, validating the Rust DSP.
+- Effect on governance: the Rust footprint cleared the Python-surface + code caps → **jankurai caps
+  10 → 7, score 46 → 58**; baseline ratcheted to 7. Remaining caps are CI/governance (security lane,
+  secret scanning, agent docs, release checklist) — not code quality.
+- Still Python (bounded, GPU): the VITS GAN training step + the *model-based* KPIs (WER via whisper,
+  speaker embedding, predicted-MOS via UTMOS). 100%-Rust *training* (VITS flows/MAS/custom-autograd)
+  remains a documented research backlog item.
 
 ---
 

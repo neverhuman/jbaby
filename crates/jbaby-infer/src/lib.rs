@@ -27,21 +27,28 @@ pub fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
-/// Read up to `limit` `"text"` fields from a JSONL manifest (e.g. val_manifest.jsonl).
-pub fn read_texts(path: &Path, limit: usize) -> Result<Vec<String>> {
+/// Read up to `limit` `(id, text)` pairs from a JSONL manifest (e.g. val_manifest.jsonl).
+/// Falls back to a positional id when the manifest has no `"id"` field.
+pub fn read_items(path: &Path, limit: usize) -> Result<Vec<(String, String)>> {
     let content = std::fs::read_to_string(path).with_context(|| format!("read {path:?}"))?;
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         let v: serde_json::Value = serde_json::from_str(line)?;
-        if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
-            out.push(t.to_string());
-            if out.len() >= limit {
-                break;
-            }
+        let text = match v.get("text").and_then(|x| x.as_str()) {
+            Some(t) => t.to_string(),
+            None => continue,
+        };
+        let id = match v.get("id").and_then(|x| x.as_str()) {
+            Some(i) => i.to_string(),
+            None => format!("{}", out.len()),
+        };
+        out.push((id, text));
+        if out.len() >= limit {
+            break;
         }
     }
     Ok(out)

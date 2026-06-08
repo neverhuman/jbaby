@@ -13,7 +13,7 @@ use clap::Parser;
 use ort::session::Session;
 use piper_rs::{ModelConfig, Piper};
 
-use jbaby_infer::{mean, percentile, read_texts};
+use jbaby_infer::{mean, percentile, read_items};
 
 #[derive(Parser)]
 #[command(name = "jbaby-infer", about = "Rust ort Piper-ONNX RTF/TTFA benchmark")]
@@ -41,6 +41,26 @@ struct Args {
         default_value = "/home/ubuntu/.micromamba/envs/jbaby/lib/python3.10/site-packages/piper_phonemize"
     )]
     espeak_data: String,
+    /// Optional: write each synthesized utterance to <out_wavs>/<id>.wav (feeds jbaby-kpi)
+    #[arg(long)]
+    out_wavs: Option<PathBuf>,
+}
+
+fn write_wav(path: &std::path::Path, samples: &[f32], sr: u32) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: sr,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer =
+        hound::WavWriter::create(path, spec).with_context(|| format!("create {path:?}"))?;
+    for &s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        writer.write_sample(v).map_err(|e| anyhow!("write sample: {e}"))?;
+    }
+    writer.finalize().map_err(|e| anyhow!("finalize wav: {e}"))?;
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -69,21 +89,27 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow!("ort: load onnx {:?}: {e}", args.model))?;
     let mut engine = Piper::from_session(session, model_config);
 
-    let texts = read_texts(&args.manifest, args.n + args.warmup)?;
-    if texts.is_empty() {
-        return Err(anyhow!("no texts found in manifest"));
+    let items = read_items(&args.manifest, args.n + args.warmup)?;
+    if items.is_empty() {
+        return Err(anyhow!("no items found in manifest"));
+    }
+    if let Some(dir) = &args.out_wavs {
+        std::fs::create_dir_all(dir).with_context(|| format!("mkdir {dir:?}"))?;
     }
 
     let mut rtfs: Vec<f64> = Vec::new();
     let mut ttfas: Vec<f64> = Vec::new();
     let mut sample_rate: u32 = 0;
-    for (i, text) in texts.iter().enumerate() {
+    for (i, (id, text)) in items.iter().enumerate() {
         let t0 = Instant::now();
         let (samples, sr) = engine
-            .create(text, false, None::<i64>, None::<f32>, None::<f32>, None::<f32>)
+            .create(text.as_str(), false, None::<i64>, None::<f32>, None::<f32>, None::<f32>)
             .map_err(|e| anyhow!("synth failed: {e}"))?;
         let dt = t0.elapsed().as_secs_f64();
         sample_rate = sr as u32;
+        if let Some(dir) = &args.out_wavs {
+            write_wav(&dir.join(format!("{id}.wav")), &samples, sample_rate)?;
+        }
         if i < args.warmup {
             continue;
         }

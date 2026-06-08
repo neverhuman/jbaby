@@ -2,8 +2,61 @@
 
 Fine-tuning **Piper `low` / 16 kHz** (our stand-in for the requested "x_low", which has no public
 checkpoint) on **LJSpeech**, warm-started from `en_US-lessac-low` (784/784 tensors loaded), 90/10
-split (11,790 train / 1,310 held-out val), batch 8, ~3,000 batches (≈2 epochs) on one RTX 3090
-shared with the live `jmcp-talk` stack (qwen-tts paused for VRAM, auto-restored).
+split (11,790 train / 1,310 held-out val), on one RTX 3090 shared with the live `jmcp-talk` stack
+(qwen-tts paused for VRAM, auto-restored).
+
+---
+
+# v2 — smarter fine-tune (lr 2e-5 + warmup + cosine + EMA) + Rust port
+
+`SmartVitsModel`: AdamW **lr 2e-5 + linear warmup(1000) + cosine→1e-6 + weight-decay 0.01 +
+grad-clip**, **generator EMA(0.9999)** used for KPI synth/export; batch 8, ~10,000 batches (~7
+epochs). KPI (incl. predicted-MOS) every 1000 batches on EMA weights.
+
+| batch | WER ↓ | CER ↓ | **speaker-sim ↑** | MOS(pred) | RTF p50 |
+|------:|------:|------:|------------------:|----------:|--------:|
+| baseline | 9.9% | 5.0% | 0.631 | 4.40 | 0.021 |
+| 1000 | **7.6%** | 4.5% | 0.640 | 4.40 | 0.014 |
+| 3000 | 8.8% | 4.9% | 0.677 | 4.40 | 0.012 |
+| 6000 | **7.3%** | 4.7% | 0.744 | **4.41** | 0.008 |
+| 8000 | 9.7% | 5.1% | 0.789 | 4.37 | 0.009 |
+| final (10000) | 9.9% | 5.2% | **0.828** | 4.31 | 0.006 |
+
+**This is the result that matters.** Versus v1 (below), the fine-tune-appropriate schedule + EMA
+**roughly halves WER and lifts MOS** while still adapting the speaker:
+
+| | v1 (lr 2e-4, no warmup) | **v2 (smart)** |
+|---|---|---|
+| WER (final) | 18.5% | **9.9%** (7.3% at the b6000 sweet spot) |
+| MOS (pred, final) | 3.77 | **4.31** (4.4 throughout) |
+| speaker-sim (final) | 0.90 | 0.83 (steadily 0.63→0.83) |
+
+In v1 WER **blew up to 20%** as the voice adapted; in v2 it **stays 7–10%** the whole run while
+speaker-sim climbs smoothly. Best all-round checkpoint ≈ step 12000 (batch 6000): WER 7.3% / spk
+0.744 / MOS 4.41 (`checkpoints/jbaby-low-v2/jbaby-low-step=12000.ckpt`). No audio augmentation:
+pitch/speed jitter of the target hurts single-speaker cloning, so it was deliberately skipped.
+
+### v2 final scorecard (EMA model, `runs/smart/final_eval.jsonl`, n=50, UTMOS)
+WER **10.1%** · CER 6.2% · **MOS 4.32 ± 0.18** · speaker-sim **0.828** · 0 failures.
+
+### v2 inference — **Rust** `ort` ONNX bench (`runs/smart/bench_rust_cpu.json`, CPU)
+RTF p50 **0.035** (≈28× real-time) · TTFA p50 **193 ms** · 100% faster-than-real-time. The Rust
+`ort` ONNX path is **~6× faster than the Python torch-CPU bench** (0.195) — the deployment win.
+Deployable artifact: `checkpoints/jbaby-low-v2/model_v2.onnx`.
+
+### Rust port (maximal Rust around the Python training kernel)
+- `crates/jbaby-gpu` — NVML telemetry, co-tenant aware.
+- `crates/jbaby-cli` (`jbaby`) — `gpu` (colored per-process telemetry) + `watch` (colored live
+  training output, in Rust).
+- `crates/jbaby-infer` — Rust Piper-ONNX inference via `ort` (+CUDA EP) — the bench above.
+- Effect on governance: the Rust footprint cleared the Python-surface caps → **jankurai caps 10 → 7,
+  score 46 → 58**; baseline ratcheted to 7.
+- Still Python (bounded, GPU): the VITS GAN training step + the WER/speaker/MOS metric models.
+  100%-Rust *training* (VITS flows/MAS/custom-autograd) remains a documented research backlog item.
+
+---
+
+# v1 — initial run (from-scratch LR 2e-4, ~2 epochs) — superseded by v2
 
 ## KPI trajectory (validation every 1000 batches, n=50 held-out utts)
 
